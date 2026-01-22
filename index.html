@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TONY STUDIO - 情人與我的戀愛生活寫真</title>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Framer Motion -->
+    <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
+    
+    <!-- JSZip -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet">
+
+    <style>
+        body {
+            font-family: 'Noto Sans TC', sans-serif;
+            background-color: #111827;
+            color: #e5e7eb;
+        }
+        .text-shadow-glow {
+            text-shadow: 0 0 10px rgba(255, 255, 255, 0.5), 0 0 20px rgba(236, 72, 153, 0.3);
+        }
+        .glass-panel {
+            background: rgba(17, 24, 39, 0.7);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        
+        /* Custom scrollbar */
+        ::-webkit-scrollbar {
+            width: 8px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #1f2937; 
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #4b5563; 
+            border-radius: 4px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: #6b7280; 
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+        const { motion, AnimatePresence } = window.Motion;
+
+        // --- Helper Functions ---
+
+        const toBase64 = file => new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.readAsDataURL(file);
+            reader.onload = () => resolve(reader.result.split(',')[1]);
+            reader.onerror = error => reject(error);
+        });
+
+        const fetchWithRetry = (url, options, retries = 5, backoff = 1000) => {
+            return new Promise((resolve, reject) => {
+                const attempt = async (retryCount, delay) => {
+                    try {
+                        const response = await fetch(url, options);
+                        if (!response.ok) {
+                            const errorData = await response.json().catch(() => ({}));
+                            console.error('API Error:', errorData);
+                            if (response.status === 429 && retryCount > 0) {
+                                console.log(`Rate limited. Retrying in ${delay / 1000}s...`);
+                                setTimeout(() => attempt(retryCount - 1, delay * 2), delay);
+                            } else if (response.status === 401 || response.status === 403) { // Adjusted for permission errors
+                                reject(new Error(`API request failed with status ${response.status}: 無效的 API Key 或權限不足。請檢查您的 Key。`));
+                            }
+                            else {
+                                reject(new Error(`API request failed with status ${response.status}: ${errorData.error?.message || 'Unknown error'}`));
+                            }
+                        } else {
+                            resolve(response.json());
+                        }
+                    } catch (error) {
+                        if (retryCount > 0) {
+                            console.log(`Request failed. Retrying in ${delay / 1000}s...`, error);
+                            setTimeout(() => attempt(retryCount - 1, delay * 2), delay);
+                        } else {
+                            reject(error);
+                        }
+                    }
+                };
+                attempt(retries, backoff);
+            });
+        };
+
+        // API Calls - Now accepting apiKey as a parameter
+        const generateImageWithRetry = async (payload, apiKey, totalAttempts = 3) => {
+            let lastError;
+            for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+                try {
+                    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${apiKey}`;
+                    
+                    const result = await fetchWithRetry(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    
+                    const base64Data = result?.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
+
+                    if (base64Data) {
+                        return `data:image/png;base64,${base64Data}`;
+                    }
+
+                    lastError = new Error("API returned no image data.");
+                    console.warn(`Attempt ${attempt}/${totalAttempts}: ${lastError.message}`);
+
+                } catch (error) {
+                    lastError = error;
+                    console.error(`Attempt ${attempt}/${totalAttempts} failed:`, error);
+                }
+
+                if (attempt < totalAttempts) {
+                    const delay = 2500 * Math.pow(2, attempt - 1);
+                    console.log(`Waiting ${delay / 1000}s before next attempt...`);
+                    await new Promise(res => setTimeout(res, delay));
+                }
+            }
+            throw new Error(`Image generation failed after ${totalAttempts} attempts. Last error: ${lastError?.message || 'Unknown error'}`);
+        };
+
+        const generateTextWithRetry = async (prompt, systemInstruction = "", apiKey) => {
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+            const payload = {
+                contents: [{ parts: [{ text: prompt }] }],
+                systemInstruction: { parts: [{ text: systemInstruction }] }
+            };
+
+            const result = await fetchWithRetry(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            return result?.candidates?.[0]?.content?.parts?.[0]?.text || "生成的文字有誤，請稍後再試。";
+        };
+
+
+        // --- App Constants ---
+
+        const STYLES = {
+            photorealistic: { name: '寫真攝影藝術', icon: '📷', description: "The art style is hyper-realistic photography, emulating a high-end portrait lens (like an 85mm f/1.4) for beautiful bokeh and a shallow depth of field. The image should look like a professional magazine-quality portrait of a romantic couple, with razor-sharp focus on the subjects, expert composition, and cinematic lighting." },
+            illustration_romantic: { name: '插畫浪漫風', icon: '🎨', description: "The art style is a beautiful, detailed digital illustration with clean lines and vibrant colors, capturing a romantic and sweet moment between the couple." },
+            watercolor_romantic: { name: '水彩浪漫風', icon: '💧', description: "The art style is a delicate and expressive watercolor painting, with soft edges and a beautiful blend of colors, portraying the couple in a dreamy, romantic atmosphere." },
+            oil_painting_romantic: { name: '油畫浪漫風', icon: '🖌️', description: "The art style is a classic oil painting with rich textures, visible brushstrokes, and a dramatic use of light and shadow (chiaroscuro), creating a timeless and epic romantic portrait." },
+            pixar: { name: '3D 皮克斯風', icon: '🧸', description: "The art style is a 3D render reminiscent of a Pixar animated film, with charming character designs of the couple, expressive features, and detailed, vibrant environments." },
+            monochrome: { name: '黑白文青風', icon: '🎞️', description: "The art style is a sophisticated black and white photograph, with rich contrast, deep blacks, and a timeless, artistic (wenqing) feel. The focus is on emotion and composition." },
+            american_comic_couple: { name: '美式漫畫情侶風', icon: '💥', description: "The art style is a classic American comic book style, featuring bold outlines, dynamic action poses, and vibrant, solid colors. The couple is depicted as the hero and heroine of their own story." },
+            clay: { name: '黏土藝術風', icon: '🏺', description: "The art style is charming claymation (stop-motion with clay figures), with visible fingerprint textures and a handcrafted, whimsical feel, showing the couple in a cute, playful scenario." },
+        };
+
+        const INITIAL_SCENES = [
+            { id: 'street_holding_hands', name: '街頭牽手', description: "A romantic urban scene where the couple is holding hands while walking down a charming city street at dusk, with warm streetlights beginning to glow." },
+            { id: 'cafe_date', name: '咖啡廳約會', description: "A cozy and stylish cafe. The couple is sitting across from each other at a small table, smiling and making eye contact, with coffee and dessert between them." },
+            { id: 'cinema', name: '電影院看電影', description: "Inside a dimly lit cinema, the couple is sitting side-by-side, sharing a bucket of popcorn and focused on the screen, their shoulders touching." },
+            { id: 'beach_sunset', name: '海邊夕陽', description: "A beautiful beach at sunset. The couple is standing close together, perhaps holding hands or embracing, silhouetted against a stunning orange and pink sky as waves gently lap the shore." },
+            { id: 'picnic', name: '野餐午后', description: "A sunny afternoon in a park. The couple is relaxing on a picnic blanket on the grass, sharing food from a basket and enjoying a lighthearted, happy moment." },
+            { id: 'travel_photo', name: '旅遊合影', description: "The couple is taking a happy selfie-style photo in front of a famous world landmark like the Eiffel Tower or Taipei 101, capturing a joyful travel memory." },
+            { id: 'kitchen_cooking', name: '廚房料理', description: "A bright, modern kitchen. The couple is cooking a meal together, playfully interacting and sharing an intimate, everyday moment of domestic bliss." },
+            { id: 'birthday_surprise', name: '生日驚喜', description: "A celebratory scene where one partner surprises the other with a birthday cake with lit candles or a gift. The atmosphere is filled with joy, and they might be about to share a kiss." },
+            { id: 'wedding', name: '婚禮紀念', description: "A beautiful wedding scene. The couple is dressed in a wedding gown and suit, either exchanging vows in a romantic ceremony or sharing a dance. The atmosphere is elegant and full of love." },
+            { id: 'holiday', name: '聖誕/節慶合影', description: "A festive scene in front of a decorated Christmas tree or watching celebratory fireworks. The couple is embracing, surrounded by warm lights, presents, and holiday cheer." },
+        ];
+
+        const RATIOS = {
+            '1:1': { name: '方形', description: 'a square aspect ratio (1:1)'},
+            '9:16': { name: '直式', description: 'a portrait aspect ratio (9:16)'},
+            '16:9': { name: '橫式', description: 'a landscape aspect ratio (16:9)'},
+        };
+
+        const getModelInstruction = (style, sceneObj, ratio) => {
+            const masterPrompt = "This image must be a high-quality, professional piece. Take the two provided photos, each of a different person, and create a single, cohesive new image where they appear as a romantic couple. It is critically important to maintain the distinct facial features of both individuals with the highest possible fidelity. They should be naturally interacting in the new scene. The composition should be a close-up or medium shot, focusing intimately on the couple's interaction and expressions. They must be realistically integrated, with correct proportions, lighting, and shadows that match the environment. The final composition should leave a slight 8% margin around the main subjects for potential text overlay.";
+            
+            const stylePrompt = STYLES[style]?.description || "A beautiful artwork.";
+            const scenePrompt = sceneObj?.description || "A lovely place.";
+            const ratioPrompt = RATIOS[ratio]?.description || "a square aspect ratio (1:1)";
+
+            return `${masterPrompt} The art style is: "${stylePrompt}". The scene is: "${scenePrompt}". The final image must have ${ratioPrompt}.`;
+        };
+
+        // --- Icons ---
+        const IconUpload = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-10 h-10"><path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" /></svg>;
+        const IconSparkles = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456ZM16.894 20.567 16.5 21.75l-.394-1.183a2.25 2.25 0 0 0-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 0 0 1.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 0 0 1.423 1.423l1.183.394-1.183.394a2.25 2.25 0 0 0-1.423 1.423Z" /></svg>;
+        const IconDownload = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" /></svg>;
+        const IconPerson1 = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-8 h-8"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 6a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0ZM4.501 20.118a7.5 7.5 0 0 1 14.998 0A17.933 17.933 0 0 1 12 21.75c-2.676 0-5.216-.584-7.499-1.632Z" /></svg>;
+        const IconPerson2 = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-8 h-8"><path strokeLinecap="round" strokeLinejoin="round" d="M17.982 18.725A7.488 7.488 0 0 0 12 15.75a7.488 7.488 0 0 0-5.982 2.975m11.963 0a9 9 0 1 0-11.963 0m11.963 0A8.966 8.966 0 0 1 12 21a8.966 8.966 0 0 1-5.982-2.275M15 9.75a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" /></svg>;
+        const IconCheck = () => <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-5 h-5"><path fillRule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm3.857-9.809a.75.75 0 0 0-1.214-.882l-3.483 4.79-1.88-1.88a.75.75 0 1 0-1.06 1.061l2.5 2.5a.75.75 0 0 0 1.137-.089l4-5.5Z" clipRule="evenodd" /></svg>;
+        const IconMagic = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456ZM16.894 20.567 16.5 21.75l-.394-1.183a2.25 2.25 0 0 0-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 0 0 1.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 0 0 1.423 1.423l1.183.394-1.183.394a2.25 2.25 0 0 0-1.423 1.423Z" /></svg>;
+        const IconKey = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z" /></svg>;
+        const IconArrowRight = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M13.5 4.5 21 12m0 0-7.5 7.5M21 12H3" /></svg>;
+
+        // --- Components ---
+
+        const Button = ({ children, onClick, disabled, primary = false, className = '', small = false }) => {
+            const baseClass = `${small ? 'px-3 py-1 text-sm' : 'px-6 py-2'} rounded-md font-semibold tracking-wider uppercase transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2`;
+            const themeClass = primary 
+                ? "bg-pink-500 text-white hover:bg-pink-400 shadow-lg shadow-pink-500/30" 
+                : "bg-transparent border border-gray-600 text-gray-300 hover:bg-gray-800 hover:text-white";
+            return <button onClick={onClick} disabled={disabled} className={`${baseClass} ${themeClass} ${className}`}>{children}</button>;
+        };
+
+        const PhotoDisplay = ({ sceneName, imageUrl, onRegenerate, onGenerateLoveNote, loveNote, isGeneratingNote }) => {
+            return (
+                <motion.div
+                    initial={{ opacity: 0, y: 20 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.5 }}
+                    className='relative group pb-4 bg-gray-900 rounded-xl shadow-lg transition-all duration-300 hover:shadow-2xl hover:scale-[1.02] flex flex-col border border-gray-800'
+                >
+                    <div className='rounded-t-xl overflow-hidden relative'>
+                        <img src={imageUrl} alt={`效果: ${sceneName}`} className={'w-full h-auto'} />
+                        <div className="absolute top-2 right-2 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
+                             <Button onClick={onRegenerate} small className="bg-black/50 hover:bg-black/80 backdrop-blur-md border-0 text-white">
+                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-4 h-4"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>
+                                重試
+                            </Button>
+                        </div>
+                    </div>
+                    
+                    <div className="p-4 flex-grow flex flex-col">
+                        <p className='text-center text-lg font-semibold text-gray-200 mb-3'>{sceneName}</p>
+                        
+                        {loveNote ? (
+                            <div className="mt-auto bg-pink-900/20 p-3 rounded-lg border border-pink-500/30">
+                                <p className="text-pink-300 italic text-sm text-center leading-relaxed">"{loveNote}"</p>
+                            </div>
+                        ) : (
+                            <div className="mt-auto flex justify-center">
+                                <Button onClick={onGenerateLoveNote} disabled={isGeneratingNote} small className="border-pink-500/50 text-pink-400 hover:bg-pink-900/30 hover:text-pink-200">
+                                     {isGeneratingNote ? <div className="animate-spin rounded-full h-4 w-4 border-2 border-pink-500 border-t-transparent" /> : <IconSparkles />}
+                                     <span>AI 甜言蜜語</span>
+                                </Button>
+                            </div>
+                        )}
+                    </div>
+                </motion.div>
+            );
+        };
+
+        const SkeletonLoader = ({ className }) => <div className={`animate-pulse bg-gray-800 ${className}`}></div>;
+
+        const LoadingCard = ({ sceneName }) => {
+            return (
+                <div className='relative pb-4 bg-gray-900 rounded-xl shadow-md overflow-hidden border border-gray-800'>
+                    <SkeletonLoader className='w-full aspect-[9/16]' />
+                    <div className="mt-3 flex justify-center">
+                        <SkeletonLoader className="h-5 w-1/2 rounded-md" />
+                    </div>
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/30">
+                        <div className="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-pink-400"></div>
+                    </div>
+                </div>
+            );
+        };
+
+        const ErrorCard = ({ sceneName, onRegenerate }) => {
+            return (
+                <div className='relative transition-all duration-500 ease-in-out group pb-4 bg-gray-900 rounded-xl shadow-md border border-gray-800'>
+                    <div className='flex flex-col items-center justify-center text-center p-4 rounded-t-xl bg-gray-800 border-2 border-dashed border-red-500/50 aspect-[9/16]'>
+                        <p className="text-red-400 font-medium mb-4">生成失敗</p>
+                        {onRegenerate && <Button onClick={onRegenerate} primary>重試</Button>}
+                    </div>
+                    <p className='text-center mt-3 text-lg font-semibold text-gray-300 px-3'>{sceneName}</p>
+                </div>
+            );
+        };
+
+        const ErrorNotification = ({ message, onDismiss }) => {
+            if (!message) return null;
+            return (
+                <div className="fixed top-5 left-1/2 z-50 w-full max-w-md p-4 bg-gray-900 border border-gray-700 text-gray-300 rounded-lg shadow-2xl flex items-center justify-between animate-fade-in-down" style={{ transform: 'translateX(-50%)' }}>
+                    <span>{message}</span>
+                    <button onClick={onDismiss} className="p-1 rounded-full hover:bg-gray-800 transition-colors ml-4">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-gray-500"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                    </button>
+                </div>
+            );
+        };
+
+        const ImageUploader = ({ title, icon, image, onImageSelect }) => {
+            const inputRef = useRef(null);
+            const handleImageUpload = async (event) => {
+                const file = event.target.files[0];
+                if (file) {
+                    try {
+                        const base64Image = await toBase64(file);
+                        onImageSelect(base64Image);
+                    } catch (err) {
+                        console.error("Error processing file:", err);
+                    }
+                }
+            };
+
+            return (
+                <div>
+                    <h3 className="text-xl font-semibold mb-4 text-white flex items-center gap-2">{icon}{title}</h3>
+                    <div
+                        className="w-full aspect-square border-4 border-dashed border-gray-700 rounded-xl flex items-center justify-center cursor-pointer hover:border-pink-500 transition-colors bg-gray-800 overflow-hidden shadow-inner group"
+                        onClick={() => inputRef.current && inputRef.current.click()}
+                    >
+                        {image ? (
+                            <img src={`data:image/png;base64,${image}`} alt="已上傳預覽" className="w-full h-full object-cover" />
+                        ) : (
+                            <div className="flex flex-col items-center justify-center p-6 text-center text-gray-500 group-hover:text-pink-400 transition-colors">
+                                <IconUpload />
+                                <p className="mt-4 text-lg text-gray-300">點擊上傳照片</p>
+                            </div>
+                        )}
+                    </div>
+                    <input type="file" ref={inputRef} onChange={handleImageUpload} accept="image/png, image/jpeg" className="hidden" />
+                </div>
+            );
+        };
+
+        const CustomSceneGenerator = ({ onAddScene, apiKey }) => {
+            const [inputValue, setInputValue] = useState("");
+            const [isGenerating, setIsGenerating] = useState(false);
+
+            const handleGenerate = async () => {
+                if (!inputValue.trim()) return;
+                setIsGenerating(true);
+                
+                try {
+                    const prompt = `You are a professional photographer. Convert this simple user idea for a romantic couple's portrait into a detailed, visually rich image generation prompt description. Keep it under 40 words. Focus on romantic atmosphere, lighting, and composition. Do not use markdown. User Input: "${inputValue}"`;
+                    
+                    const description = await generateTextWithRetry(prompt, "", apiKey);
+                    
+                    // Create a new scene object
+                    const newScene = {
+                        id: `custom_${Date.now()}`,
+                        name: inputValue.length > 8 ? inputValue.substring(0, 8) + '...' : inputValue,
+                        description: description,
+                        isCustom: true
+                    };
+                    
+                    onAddScene(newScene);
+                    setInputValue("");
+                } catch (error) {
+                    console.error("Failed to generate scene description", error);
+                    alert("場景生成失敗，請稍後再試。");
+                } finally {
+                    setIsGenerating(false);
+                }
+            };
+
+            return (
+                <div className="mt-8 p-6 bg-gray-800 rounded-xl border border-gray-700">
+                    <h3 className="text-lg font-semibold text-white mb-2 flex items-center gap-2">
+                        <IconMagic />
+                        <span>AI 靈感場景 (自訂您的夢幻約會)</span>
+                    </h3>
+                    <p className="text-gray-400 text-sm mb-4">輸入一個簡單的想法（例如：「在熱氣球上」、「穿著漢服在古城」），讓 Gemini 為您打造專屬場景。</p>
+                    <div className="flex gap-2">
+                        <input 
+                            type="text" 
+                            value={inputValue}
+                            onChange={(e) => setInputValue(e.target.value)}
+                            placeholder="輸入您的想法..." 
+                            className="flex-grow bg-gray-900 border border-gray-600 rounded-md px-4 py-2 text-white focus:outline-none focus:border-pink-500 focus:ring-1 focus:ring-pink-500"
+                            onKeyDown={(e) => e.key === 'Enter' && handleGenerate()}
+                        />
+                        <Button onClick={handleGenerate} disabled={isGenerating || !inputValue.trim()} primary small className="whitespace-nowrap">
+                            {isGenerating ? "設計中..." : "✨ 生成場景"}
+                        </Button>
+                    </div>
+                </div>
+            );
+        };
+
+        // --- Landing Page Component ---
+        const LandingPage = ({ onStart }) => {
+            const [keyInput, setKeyInput] = useState("");
+
+            return (
+                <div className="min-h-screen flex items-center justify-center p-4 relative overflow-hidden">
+                    {/* Background decoration */}
+                    <div className="absolute inset-0 bg-gradient-to-br from-gray-900 via-gray-800 to-black z-0"></div>
+                    <div className="absolute top-0 left-0 w-full h-full bg-[url('https://www.transparenttextures.com/patterns/stardust.png')] opacity-20 z-0"></div>
+                    <div className="absolute w-96 h-96 bg-pink-600/20 rounded-full blur-3xl -top-20 -left-20"></div>
+                    <div className="absolute w-96 h-96 bg-blue-600/20 rounded-full blur-3xl bottom-0 right-0"></div>
+
+                    <motion.div 
+                        initial={{ opacity: 0, scale: 0.95 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        className="glass-panel max-w-lg w-full p-8 rounded-2xl shadow-2xl relative z-10 text-center border-t border-gray-700"
+                    >
+                        <div className="flex justify-center mb-6">
+                            <img src="https://i.postimg.cc/fT2sQW09/1.png" alt="TONY STUDIO Logo" className="h-32 w-auto object-contain drop-shadow-lg" />
+                        </div>
+                        
+                        <h1 className="text-3xl font-black text-white mb-2 tracking-wide">TONY STUDIO</h1>
+                        <h2 className="text-xl text-pink-400 font-bold mb-8">情人與我的戀愛生活寫真</h2>
+                        
+                        <div className="space-y-6 text-left">
+                            <div>
+                                <label className="block text-sm font-medium text-gray-400 mb-2 flex items-center gap-2">
+                                    <IconKey /> 輸入您的 Google Gemini API Key
+                                </label>
+                                <input 
+                                    type="password"
+                                    value={keyInput}
+                                    onChange={(e) => setKeyInput(e.target.value)}
+                                    placeholder="Paste your API key here..."
+                                    className="w-full bg-gray-900/80 border border-gray-600 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-pink-500 focus:ring-2 focus:ring-pink-500/50 transition-all placeholder-gray-600"
+                                />
+                            </div>
+
+                            <Button 
+                                onClick={() => onStart(keyInput)} 
+                                disabled={!keyInput.trim()} 
+                                primary 
+                                className="w-full py-3 text-lg"
+                            >
+                                開始創作 <IconArrowRight />
+                            </Button>
+                        </div>
+
+                        <div className="mt-8 pt-6 border-t border-gray-700/50 text-sm text-gray-400">
+                            <p className="mb-2">還沒有 API Key 嗎？</p>
+                            <a 
+                                href="https://aistudio.google.com/app/apikey" 
+                                target="_blank" 
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center text-pink-400 hover:text-pink-300 font-medium transition-colors border-b border-pink-400/30 hover:border-pink-300 pb-0.5"
+                            >
+                                前往 Google AI Studio 免費申請
+                                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4 ml-1"><path fillRule="evenodd" d="M4.25 5.5a.75.75 0 0 0-.75.75v8.5c0 .414.336.75.75.75h8.5a.75.75 0 0 0 .75-.75v-4a.75.75 0 0 1 1.5 0v4A2.25 2.25 0 0 1 12.75 17h-8.5A2.25 2.25 0 0 1 2 14.75v-8.5A2.25 2.25 0 0 1 4.25 4h5a.75.75 0 0 1 0 1.5h-5Z" clipRule="evenodd" /><path fillRule="evenodd" d="M6.194 12.753a.75.75 0 0 0 1.06.053L16.5 4.44v2.81a.75.75 0 0 0 1.5 0v-4.5a.75.75 0 0 0-.75-.75h-4.5a.75.75 0 0 0 0 1.5h2.553l-9.056 8.194a.75.75 0 0 0-.053 1.06Z" clipRule="evenodd" /></svg>
+                            </a>
+                            <p className="mt-4 text-xs text-gray-500">您的 Key 僅用於此瀏覽器會話，不會被儲存或傳送至我們的伺服器。</p>
+                        </div>
+                    </motion.div>
+                </div>
+            );
+        };
+
+
+        // --- Main App Component ---
+        const MainApp = ({ apiKey, onBack }) => {
+            const [person1Image, setPerson1Image] = useState(null);
+            const [person2Image, setPerson2Image] = useState(null);
+            const [generatedImages, setGeneratedImages] = useState([]);
+            const [isLoading, setIsLoading] = useState(false);
+            const [error, setError] = useState(null);
+            const resultsRef = useRef(null);
+
+            const [selectedStyle, setSelectedStyle] = useState('photorealistic');
+            const [selectedRatio, setSelectedRatio] = useState('9:16');
+            
+            // Scene State
+            const [scenes, setScenes] = useState(INITIAL_SCENES);
+            const [selectedScenes, setSelectedScenes] = useState([]);
+
+            const handleSceneToggle = (sceneId) => {
+                setSelectedScenes(prev =>
+                    prev.includes(sceneId)
+                        ? prev.filter(id => id !== sceneId)
+                        : [...prev, sceneId]
+                );
+            };
+            
+            const handleSelectAllScenes = () => {
+                if (selectedScenes.length === scenes.length) {
+                    setSelectedScenes([]);
+                } else {
+                    setSelectedScenes(scenes.map(s => s.id));
+                }
+            };
+
+            const handleAddCustomScene = (newScene) => {
+                setScenes(prev => [...prev, newScene]);
+                setSelectedScenes(prev => [...prev, newScene.id]); 
+            };
+
+            const handleGenerateClick = async () => {
+                if (!person1Image || !person2Image) { setError("請上傳您與伴侶的照片！"); return; }
+                if (!selectedStyle) { setError("請選擇一種藝術風格！"); return; }
+                if (selectedScenes.length === 0) { setError("請至少選擇一個戀愛場景！"); return; }
+                if (!selectedRatio) { setError("請選擇圖片尺寸！"); return; }
+
+                setIsLoading(true);
+                setError(null);
+                setGeneratedImages([]);
+                
+                setTimeout(() => { resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 100);
+
+                const selectedSceneObjects = selectedScenes.map(id => scenes.find(s => s.id === id));
+
+                const initialPlaceholders = selectedSceneObjects.map(scene => ({
+                    id: scene.id,
+                    name: scene.name,
+                    description: scene.description,
+                    status: 'pending',
+                    imageUrl: null,
+                    loveNote: null,
+                    isGeneratingNote: false
+                }));
+                setGeneratedImages(initialPlaceholders);
+
+                for (let i = 0; i < selectedSceneObjects.length; i++) {
+                    const sceneObj = selectedSceneObjects[i];
+                    try {
+                        const modelInstruction = getModelInstruction(selectedStyle, sceneObj, selectedRatio);
+                        
+                        const payload = {
+                            contents: [{
+                                parts: [
+                                    { text: modelInstruction },
+                                    { inlineData: { mimeType: "image/png", data: person1Image } },
+                                    { inlineData: { mimeType: "image/png", data: person2Image } }
+                                ]
+                            }],
+                        };
+
+                        const imageUrl = await generateImageWithRetry(payload, apiKey);
+
+                        setGeneratedImages(prev => prev.map((img, index) => 
+                            index === i ? { ...img, status: 'success', imageUrl } : img
+                        ));
+
+                    } catch (err) {
+                        console.error(`Failed to generate image for ${sceneObj.id}:`, err);
+                        setGeneratedImages(prev => prev.map((img, index) =>
+                            index === i ? { ...img, status: 'failed' } : img
+                        ));
+                    }
+                }
+
+                setIsLoading(false);
+            };
+
+            const regenerateImageAtIndex = async (imageIndex) => {
+                const imageToRegenerate = generatedImages[imageIndex];
+                if (!imageToRegenerate || !person1Image || !person2Image) return;
+
+                setGeneratedImages(prev => prev.map((img, index) =>
+                    index === imageIndex ? { ...img, status: 'pending', loveNote: null } : img
+                ));
+                setError(null);
+
+                try {
+                    const sceneObj = scenes.find(s => s.id === imageToRegenerate.id) || { description: imageToRegenerate.description };
+                    const modelInstruction = getModelInstruction(selectedStyle, sceneObj, selectedRatio);
+                    
+                    const payload = {
+                        contents: [{
+                            parts: [
+                                { text: modelInstruction },
+                                { inlineData: { mimeType: "image/png", data: person1Image } },
+                                { inlineData: { mimeType: "image/png", data: person2Image } }
+                            ]
+                        }],
+                    };
+
+                    const imageUrl = await generateImageWithRetry(payload, apiKey);
+                    setGeneratedImages(prev => prev.map((img, index) =>
+                        index === imageIndex ? { ...img, status: 'success', imageUrl } : img
+                    ));
+                } catch (err) {
+                    console.error(`Regeneration failed for ${imageToRegenerate.id}:`, err);
+                    setError(`唉呀！為 "${imageToRegenerate.name}" 重新生成失敗了。請再試一次。`);
+                    setGeneratedImages(prev => prev.map((img, index) =>
+                        index === imageIndex ? { ...img, status: 'failed' } : img
+                    ));
+                }
+            };
+
+            const generateLoveNote = async (index) => {
+                const image = generatedImages[index];
+                if (!image) return;
+
+                setGeneratedImages(prev => prev.map((img, i) => i === index ? { ...img, isGeneratingNote: true } : img));
+
+                try {
+                    const prompt = `Write a very short, romantic, and poetic caption in Traditional Chinese (繁體中文) for a photo of a couple in the following scene: "${image.name}". The mood should be sweet, emotional, and loving. Maximum 20 words. No emojis inside the text.`;
+                    const note = await generateTextWithRetry(prompt, "", apiKey);
+                    
+                    setGeneratedImages(prev => prev.map((img, i) => i === index ? { ...img, isGeneratingNote: false, loveNote: note } : img));
+                } catch (error) {
+                    console.error("Failed to generate love note", error);
+                    setGeneratedImages(prev => prev.map((img, i) => i === index ? { ...img, isGeneratingNote: false } : img));
+                }
+            }
+            
+            const handleZipDownload = async () => {
+                if (typeof JSZip === 'undefined') {
+                    setError("壓縮函式庫尚未載入，請稍後再試。");
+                    return;
+                }
+
+                const successfulImages = generatedImages.filter(img => img.status === 'success');
+                if (successfulImages.length === 0) {
+                    setError("沒有成功的圖片可以下載。");
+                    return;
+                }
+            
+                const zip = new JSZip();
+                try {
+                    const imagePromises = successfulImages.map(async (img, index) => {
+                        const response = await fetch(img.imageUrl);
+                        const blob = await response.blob();
+                        const fileName = `戀愛寫真-${index + 1}-${img.name.replace(/[\\/:"*?<>|()\s]/g, '')}.png`;
+                        zip.file(fileName, blob);
+                        
+                        if (img.loveNote) {
+                             zip.file(`戀愛寫真-${index + 1}-${img.name}-寄語.txt`, img.loveNote);
+                        }
+                    });
+                    await Promise.all(imagePromises);
+                    const content = await zip.generateAsync({ type: "blob" });
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(content);
+                    link.download = "情人戀愛生活寫真集.zip";
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                } catch(err) {
+                    setError("建立壓縮檔失敗，請重試。");
+                    console.error(err);
+                }
+            };
+
+            const handleStartOver = () => {
+                setGeneratedImages([]);
+                setPerson1Image(null);
+                setPerson2Image(null);
+                setError(null);
+                setSelectedScenes([]);
+                setScenes(INITIAL_SCENES); 
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+            };
+
+            const progress = generatedImages.length > 0
+                ? (generatedImages.filter(img => img.status !== 'pending').length / generatedImages.length) * 100
+                : 0;
+
+            return (
+                <motion.div 
+                    initial={{ opacity: 0 }} 
+                    animate={{ opacity: 1 }}
+                    className="bg-transparent text-gray-200 min-h-screen flex flex-col items-center p-4 pb-20"
+                >
+                     <ErrorNotification message={error} onDismiss={() => setError(null)} />
+                    
+                    <div className="w-full max-w-7xl mx-auto">
+                        
+                        <header className="text-center my-8 relative">
+                            <button onClick={onBack} className="absolute left-0 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white flex items-center gap-2 transition-colors">
+                                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+                                <span>返回首頁</span>
+                            </button>
+                            <h1 className="text-4xl md:text-5xl font-black tracking-tight leading-tight">
+                                <span className="text-gray-200 text-shadow-glow">TONY STUDIO</span><br />
+                                <span className="text-pink-400">情人與我的戀愛生活寫真</span>
+                            </h1>
+                            <p className="mt-4 text-gray-400 max-w-2xl mx-auto">想跟親愛的伴侶留下美好的回憶及生活寫真，一鍵讓您成真，永難忘懷!</p>
+                        </header>
+
+                        <main>
+                            <div className="glass-panel p-8 rounded-2xl shadow-2xl mb-16">
+                                <div className="space-y-12">
+                                    {/* Step 1: Image Uploads */}
+                                    <div>
+                                        <h2 className="text-2xl font-semibold mb-6 text-white border-l-4 border-pink-500 pl-4">1. 上傳照片</h2>
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                                            <ImageUploader title="我的照片" icon={<IconPerson1 />} image={person1Image} onImageSelect={setPerson1Image} />
+                                            <ImageUploader title="伴侶照片" icon={<IconPerson2 />} image={person2Image} onImageSelect={setPerson2Image} />
+                                        </div>
+                                    </div>
+                                    
+                                    {/* Step 2: Style Selection */}
+                                    <div>
+                                        <h2 className="text-2xl font-semibold mb-6 text-white border-l-4 border-pink-500 pl-4">2. 選擇風格</h2>
+                                        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-4">
+                                            {Object.entries(STYLES).map(([key, style]) => (
+                                                <div key={key} onClick={() => setSelectedStyle(key)} className={`cursor-pointer p-4 rounded-xl border-2 text-center transition-all duration-300 transform hover:scale-105 ${selectedStyle === key ? 'border-pink-500 bg-pink-900/40 shadow-[0_0_15px_rgba(236,72,153,0.3)]' : 'border-gray-700 bg-gray-800 hover:border-gray-600'}`}>
+                                                    <div className="text-4xl mb-2">{style.icon}</div>
+                                                    <p className="font-semibold text-white">{style.name}</p>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                    {/* Step 3: Scene Selection */}
+                                    <div>
+                                        <div className="flex justify-between items-center mb-6">
+                                            <h2 className="text-2xl font-semibold text-white border-l-4 border-pink-500 pl-4">3. 選擇場景</h2>
+                                            <Button onClick={handleSelectAllScenes}>{selectedScenes.length === scenes.length ? '取消全選' : '一鍵全選'}</Button>
+                                        </div>
+                                        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
+                                            {scenes.map((scene) => (
+                                                <div key={scene.id} onClick={() => handleSceneToggle(scene.id)} className={`relative cursor-pointer p-4 rounded-xl border-2 transition-all duration-300 ${selectedScenes.includes(scene.id) ? 'border-pink-500 bg-pink-900/40 shadow-[0_0_15px_rgba(236,72,153,0.3)]' : 'border-gray-700 bg-gray-800 hover:border-gray-600'} ${scene.isCustom ? 'border-dashed border-pink-400' : ''}`}>
+                                                    <p className="font-semibold text-white">{scene.name}</p>
+                                                    {selectedScenes.includes(scene.id) && <div className="absolute top-2 right-2 text-pink-400"><IconCheck /></div>}
+                                                </div>
+                                            ))}
+                                        </div>
+
+                                        {/* AI Scene Generator */}
+                                        <CustomSceneGenerator onAddScene={handleAddCustomScene} apiKey={apiKey} />
+                                    </div>
+
+                                    {/* Step 4: Ratio Selection */}
+                                    <div>
+                                        <h2 className="text-2xl font-semibold mb-6 text-white border-l-4 border-pink-500 pl-4">4. 選擇尺寸</h2>
+                                        <div className="flex justify-center gap-4">
+                                            {Object.entries(RATIOS).map(([key, ratio]) => (
+                                                <Button key={key} onClick={() => setSelectedRatio(key)} className={`w-32 ${selectedRatio === key ? 'bg-pink-500 text-white shadow-lg' : ''}`} primary={selectedRatio === key}>
+                                                    {ratio.name}<br/><span className="text-xs opacity-80">{key}</span>
+                                                </Button>
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                </div>
+                                
+                                <div className="mt-16 text-center">
+                                     <Button onClick={handleGenerateClick} disabled={isLoading} primary className="text-lg px-12 py-4 shadow-xl hover:shadow-2xl hover:shadow-pink-500/20 transform hover:-translate-y-1">
+                                        <div className="flex items-center gap-3">
+                                            {isLoading ? (<> <div className="animate-spin rounded-full h-5 w-5 border-t-2 border-b-2 border-white"></div>{`生成中... (${Math.round(progress)}%)`}</>) 
+                                            : (<><IconSparkles />一鍵生成</>)}
+                                        </div>
+                                     </Button>
+                                </div>
+                            </div>
+
+                            <div ref={resultsRef}>
+                                {(isLoading || generatedImages.length > 0) && (
+                                    <div className="mt-16">
+                                        <h2 className="text-3xl font-bold text-white mb-8 text-center">您的 AI 戀愛寫真成果</h2>
+                                        {isLoading && (
+                                            <div className="w-full max-w-4xl mx-auto mb-8 text-center">
+                                                <div className="bg-gray-800 rounded-full h-3 overflow-hidden shadow-md border border-gray-700">
+                                                    <motion.div className="bg-gradient-to-r from-pink-500 to-purple-500 h-3 rounded-full" initial={{ width: 0 }} animate={{ width: `${progress}%` }} transition={{ duration: 0.5 }} />
+                                                </div>
+                                                <p className="text-gray-400 mt-4 text-sm animate-pulse">AI 正在施展魔法... 請勿關閉視窗</p>
+                                            </div>
+                                        )}
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-8 mt-8">
+                                            {generatedImages.map((img, index) => {
+                                                switch (img.status) {
+                                                    case 'success':
+                                                        return (
+                                                            <PhotoDisplay 
+                                                                key={`${img.id}-${index}-success`} 
+                                                                sceneName={img.name} 
+                                                                imageUrl={img.imageUrl} 
+                                                                onRegenerate={() => regenerateImageAtIndex(index)}
+                                                                onGenerateLoveNote={() => generateLoveNote(index)}
+                                                                loveNote={img.loveNote}
+                                                                isGeneratingNote={img.isGeneratingNote}
+                                                            />
+                                                        );
+                                                    case 'failed':
+                                                        return <ErrorCard key={`${img.id}-${index}-failed`} sceneName={img.name} onRegenerate={() => regenerateImageAtIndex(index)} />;
+                                                    case 'pending':
+                                                    default:
+                                                        return <LoadingCard key={`${img.id}-${index}-pending`} sceneName={img.name} />;
+                                                }
+                                            })}
+                                        </div>
+                                    </div>
+                                )}
+
+                                {!isLoading && generatedImages.length > 0 && (
+                                    <div className="text-center mt-16 mb-12 flex flex-wrap justify-center gap-6">
+                                        <Button onClick={handleStartOver}>重新開始</Button>
+                                        <Button onClick={handleZipDownload} primary>
+                                            <div className="flex items-center gap-2"><IconDownload /><span>下載全部 (ZIP)</span></div>
+                                        </Button>
+                                    </div>
+                                )}
+                            </div>
+                        </main>
+
+                        <footer className="text-center mt-16 text-gray-500 text-sm">
+                            <p className="font-semibold text-gray-400">創作者：TONY YANG 楊文澤 老師</p>
+                            <p className="mt-2 max-w-2xl mx-auto">溫馨提醒：發揮您的創意，與AI一起創作屬於您與摯愛伴侶的生活寫真集，一起進入TONY老師的AI魔法世界!</p>
+                        </footer>
+
+                    </div>
+                </motion.div>
+            );
+        };
+
+        // --- Root Component ---
+        const App = () => {
+            const [apiKey, setApiKey] = useState(null);
+
+            const handleStart = (key) => {
+                setApiKey(key);
+            };
+
+            const handleBack = () => {
+                setApiKey(null);
+            };
+
+            return (
+                <AnimatePresence mode="wait">
+                    {!apiKey ? (
+                        <LandingPage key="landing" onStart={handleStart} />
+                    ) : (
+                        <MainApp key="app" apiKey={apiKey} onBack={handleBack} />
+                    )}
+                </AnimatePresence>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
